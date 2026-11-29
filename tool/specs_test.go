@@ -35,6 +35,26 @@ func scopesYAML(sizes ...int) string {
 	return "scopes: [" + strings.Join(parts, ", ") + "]\n"
 }
 
+func TestEmptyHeadingEndsRequirement(t *testing.T) {
+	config, base := fixture(t)
+	rules := filepath.Join(base, "source/rules.md")
+	valid := strings.TrimRight(string(manyRequirements(1)), "\n")
+	for _, tc := range []struct{ name, ending string }{
+		{"eof", "##"},
+		{"crlf", "  ### ###\r\n\r\nТребование: текст другого раздела.\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFixture(t, rules, []byte(valid+"\n\n"+tc.ending))
+			view := runOK(t, "index", config).(map[string]any)
+			reqs := view["requirements"].([]Requirement)
+			if len(reqs) != 1 || reqs[0].Source.Quote != strings.SplitN(valid, "\n\n", 2)[1] {
+				t.Fatalf("пустой заголовок завершает блок до следующего раздела: %+v", reqs)
+			}
+			runOK(t, "prepare", config, tc.name)
+		})
+	}
+}
+
 // tool-spec 20.1: the binary never splits norms; it names every scope above scopeAdvisoryRequirements.
 func TestScopeAdvisories(t *testing.T) {
 	config, base := fixture(t)

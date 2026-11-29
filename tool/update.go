@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
@@ -131,8 +132,18 @@ func assetFor(m ReleaseManifest, goos, goarch string) (ReleaseAsset, bool) {
 }
 
 // Errors name the failing step only: transport errors embed the URL and bodies may be attacker-controlled.
-func fetch(client *http.Client, url string, limit int64) ([]byte, error) {
-	resp, err := client.Get(url)
+func fetch(ctx context.Context, client *http.Client, url string, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, errors.New("недопустимый адрес релиза")
+	}
+	resp, err := client.Do(req)
+	if ctx.Err() != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, errors.New("сервер релиза недоступен")
 	}
@@ -141,6 +152,9 @@ func fetch(client *http.Client, url string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("сервер релиза ответил статусом %d", resp.StatusCode)
 	}
 	data, err := readLimited(resp.Body, limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		if int64(len(data)) > limit {
 			return nil, fmt.Errorf("ответ релиза: %w", err)
@@ -150,7 +164,7 @@ func fetch(client *http.Client, url string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func runUpdate(client *http.Client, baseURL, exe, current, pubHex string) (map[string]any, error) {
+func runUpdate(ctx context.Context, client *http.Client, baseURL, exe, current, pubHex string) (map[string]any, error) {
 	if !releaseBuild(current, pubHex) {
 		return nil, errors.New("обновление недоступно в сборке из исходников; установите релиз через install.sh")
 	}
@@ -161,11 +175,11 @@ func runUpdate(client *http.Client, baseURL, exe, current, pubHex string) (map[s
 	if filepath.Base(resolved) != binaryName {
 		return nil, errors.New("обновляется только исполняемый файл с именем spec-audit")
 	}
-	raw, err := fetch(client, baseURL+"/"+releaseManifestName, maxConfig)
+	raw, err := fetch(ctx, client, baseURL+"/"+releaseManifestName, maxConfig)
 	if err != nil {
 		return nil, err
 	}
-	sig, err := fetch(client, baseURL+"/"+releaseSigName, ed25519.SignatureSize)
+	sig, err := fetch(ctx, client, baseURL+"/"+releaseSigName, ed25519.SignatureSize)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +202,7 @@ func runUpdate(client *http.Client, baseURL, exe, current, pubHex string) (map[s
 		return nil, errors.New("в релизе нет ассета для текущей платформы")
 	}
 	slog.Debug("update: ассет выбран", "os", asset.OS, "arch", asset.Arch, "file", asset.File)
-	bin, err := fetch(client, baseURL+"/"+asset.File, maxFile)
+	bin, err := fetch(ctx, client, baseURL+"/"+asset.File, maxFile)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +215,7 @@ func runUpdate(client *http.Client, baseURL, exe, current, pubHex string) (map[s
 	}
 	defer dir.Close()
 	// atomicWrite sets the exact mode on the temporary file before the rename: a refusal here means the old bytes stay.
-	if err := atomicWrite(dir, binaryName, bin, 0755); err != nil {
+	if err := atomicWriteContext(ctx, dir, binaryName, bin, 0755); err != nil {
 		return nil, err
 	}
 	slog.Info("update: бинарник заменён", "from", current, "to", m.Version, "bytes", len(bin))

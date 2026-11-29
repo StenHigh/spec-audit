@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type ReviewDecision struct {
@@ -1068,6 +1069,167 @@ func summarizeReviews(runID string, m Manifest, state State, fresh bool, journal
 	summary.BasisSHA256 = reviewBasis(m.SnapshotID, state, previous)
 	return summary
 }
+
+// contradictionCitations keeps role quotes only from contradicted assessments (§44.1)
+// and the host's own quotes. Adopted supporting context is outside this set.
+func contradictionCitations(reports *os.Root, runID string, m Manifest, state State, journal reviewJournal, review ReviewSummary) map[string][]Citation {
+	return runContradictionCitations(reports, runID, m, state, journal, review, map[string]bool{})
+}
+
+func runContradictionCitations(reports *os.Root, runID string, m Manifest, state State, journal reviewJournal, review ReviewSummary, visited map[string]bool) map[string][]Citation {
+	if !review.Complete || review.Latest == nil || len(journal.Records) == 0 || visited[runID] {
+		return nil
+	}
+	visited[runID] = true
+	record, err := validateReview([]byte(journal.Records[len(journal.Records)-1]), runID, m, nil, false)
+	if err != nil {
+		return nil
+	}
+	code := map[string][]Citation{}
+	seen := map[string]map[Citation]bool{}
+	legacy := map[string][]Citation{}
+	for _, a := range record.Assessments {
+		if a.Implementation == "contradicted" {
+			seen[a.RequirementID] = map[Citation]bool{}
+		}
+	}
+	add := func(id string, citations []Citation) {
+		known, contradicted := seen[id]
+		if !contradicted {
+			return
+		}
+		for _, c := range citations {
+			if !known[c] {
+				known[c] = true
+				code[id] = append(code[id], c)
+			}
+		}
+	}
+	for _, entry := range state.Entries {
+		if entry.Result == nil {
+			continue
+		}
+		for _, a := range entry.Result.Assessments {
+			if a.Implementation == "contradicted" {
+				add(a.RequirementID, a.Code)
+			}
+		}
+	}
+	for _, a := range record.Assessments {
+		id := a.RequirementID
+		add(id, a.Code)
+		if a.Implementation != "contradicted" || record.Concur[id] != "carried" {
+			continue
+		}
+		if carried := carriedVerdict(m, id); carried != nil && carried.KnownDefect {
+			if evidence, recorded := m.Incremental.ContradictionCode[id]; recorded {
+				for _, i := range evidence.Adopted {
+					add(id, carried.Code[i:i+1]) // readRunState already checked the indices.
+				}
+				add(id, evidence.Other)
+			} else {
+				legacy[id] = carried.Code
+			}
+		}
+	}
+	if len(legacy) > 0 {
+		previous := legacyContradictionCitations(reports, m.Incremental, visited)
+		for id, candidates := range legacy {
+			confirmed := map[Citation]bool{}
+			for _, c := range previous[id] {
+				confirmed[c] = true
+			}
+			for _, c := range candidates {
+				if confirmed[c] {
+					add(id, []Citation{c})
+				}
+			}
+		}
+	}
+	return code
+}
+
+// A legacy manifest contains the adopted union but has no role-level classification.
+// Its prior run can restore the subset when the exact decision is still verifiable.
+func legacyContradictionCitations(reports *os.Root, plan *IncrementalPlan, visited map[string]bool) map[string][]Citation {
+	since := plan.SinceRun
+	if !slugRE.MatchString(since) || visited[since] || len(visited) >= 64 {
+		return nil
+	}
+	run, err := reports.OpenRoot(since)
+	if err != nil {
+		return nil
+	}
+	defer run.Close()
+	var m Manifest
+	data, err := readRoot(run, "manifest.json", maxState)
+	if err != nil || strictJSON(data, &m) != nil {
+		return nil
+	}
+	state, err := readRunState(run, m, false)
+	if err != nil {
+		return nil
+	}
+	journal, err := readReviews(run, since, m)
+	if err != nil {
+		return nil
+	}
+	summary := summarizeReviews(since, m, state, false, journal)
+	for i, historical := range summary.History {
+		if historical.ReviewID != plan.ReviewID {
+			continue
+		}
+		if i+1 != len(journal.Records) {
+			journal.Records = journal.Records[:i+1]
+			summary = summarizeReviews(since, m, state, false, journal)
+		}
+		run.Close()
+		return runContradictionCitations(reports, since, m, state, journal, summary, visited)
+	}
+	return nil
+}
+
+func validateContradictionCode(m Manifest, sources *sourceCache) error {
+	if m.Incremental == nil {
+		return nil
+	}
+	for id, evidence := range m.Incremental.ContradictionCode {
+		carried := carriedVerdict(m, id)
+		if carried == nil || !carried.KnownDefect || carried.Implementation != "contradicted" || evidence.Adopted == nil || len(evidence.Other) > 2*128 {
+			return errors.New("неверное основание contradiction_code")
+		}
+		adopted := map[Citation]bool{}
+		for _, c := range carried.Code {
+			adopted[c] = true
+		}
+		citations := append([]Citation{}, evidence.Other...)
+		previous := -1
+		for _, i := range evidence.Adopted {
+			if i <= previous || i >= len(carried.Code) {
+				return errors.New("неверный индекс contradiction_code")
+			}
+			citations = append(citations, carried.Code[i])
+			previous = i
+		}
+		for _, c := range evidence.Other {
+			if adopted[c] {
+				return errors.New("цитата contradiction_code.other уже входит в вердикт")
+			}
+		}
+		seen := map[Citation]bool{}
+		for _, c := range citations {
+			if seen[c] {
+				return errors.New("повторная цитата contradiction_code")
+			}
+			seen[c] = true
+			if err := checkCitations(nil, []Citation{c}, nil, Requirement{}, m, sources); err != nil {
+				return fmt.Errorf("contradiction_code: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 func reviewContext(reports, run *os.Root, runID string, m Manifest, state State, fresh bool, related []string) (ReviewContext, error) {
 	journal, err := readReviews(run, runID, m)
 	if err != nil {
@@ -1526,4 +1688,21 @@ func validateHostDecision(run *os.Root, runID string, m Manifest, state State, p
 	own := sortedKeys(staged.record.Own)
 	slog.Info("validate: решение хоста проверено", "run_id", runID, "review_id", staged.record.ReviewID, "version", staged.record.Version, "duplicate", staged.duplicate, "own_citations", len(own))
 	return map[string]any{"valid": true, "version": staged.record.Version, "review_id": staged.record.ReviewID, "duplicate": staged.duplicate, "review_state": reviewState, "requirements": len(staged.record.Assessments), "own_citations": own}, nil
+}
+
+// lockBaselineRead observes the source run while its delivery and decision are
+// stable. Restored stores omit lock files and can still be read without writes.
+func lockBaselineRead(reports *os.Root, runID string) (func(), error) {
+	lock, err := reports.OpenFile("."+runID+".lock", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if os.IsNotExist(err) {
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("since: run %s занят активной операцией: %w", runID, err)
+	}
+	return func() { lock.Close() }, nil
 }

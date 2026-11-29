@@ -426,7 +426,7 @@ func TestAcceptedStorageGuards(t *testing.T) {
 		t.Fatal("превышение 64 кандидатов принято")
 	}
 	d := AcceptedDecision{Version: 1, DecisionID: "limit", BaseIndex: emptyAccepted().Head, RawSHA256: digest(nil), Operations: make([]AcceptedOperation, 129)}
-	if _, err := applyAccepted(emptyAccepted(), legacyRaw{}, d, nil, nil); err == nil {
+	if _, err := applyAccepted(emptyAccepted(), legacyRaw{}, d, nil, nil, false); err == nil {
 		t.Fatal("превышение 128 операций принято")
 	}
 }
@@ -514,7 +514,7 @@ func TestAcceptedHashVector(t *testing.T) {
 	if err := legacyDecode(decisionBytes, &decision); err != nil {
 		t.Fatal(err)
 	}
-	state, err := applyAccepted(emptyAccepted(), raw, decision, rawBytes, decisionBytes)
+	state, err := applyAccepted(emptyAccepted(), raw, decision, rawBytes, decisionBytes, false)
 	if err != nil || state.Head != "4ecd27261cba2e086d35b5943b49c9383c9fc78e866c1bfd09a9a66aa7d7f0cf" {
 		t.Fatal("изменена цепочка head", err)
 	}
@@ -568,7 +568,7 @@ func TestAcceptedAppendBounds(t *testing.T) {
 			raw := append(append([]byte{}, plain...), bytes.Repeat([]byte("\t"), 3<<20)...)
 			decision := AcceptedDecision{1, fmt.Sprintf("large-%d", i), state.Head, digest(raw), []AcceptedOperation{}, false, nil}
 			encoded := legacyMarshal(t, decision)
-			state, err = applyAccepted(state, rawValue, decision, raw, encoded)
+			state, err = applyAccepted(state, rawValue, decision, raw, encoded, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1182,6 +1182,19 @@ func TestAcceptNarrowed(t *testing.T) {
 	if _, err := execute([]string{"check", config, rawPath, write("wider", "Лимит одного файла — 8 МиБ включительно для всех", "accept")}); err == nil || !strings.Contains(err.Error(), "добавляет слово") {
 		t.Fatal("добавление смысла — отказ", err)
 	}
+	for _, tc := range []struct{ id, statement, added string }{
+		{"number", "Лимит одного файла — 99 МиБ", "99"},
+		{"negation", "Лимит одного файла — не 8 МиБ", "не"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			path := write(tc.id, tc.statement, "accept")
+			for _, command := range []string{"check", "reconcile"} {
+				if _, err := execute([]string{command, config, rawPath, path}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("C001: narrowed_statement добавляет слово %q", tc.added)) {
+					t.Fatalf("%s: ожидается отказ с добавленным словом %q: %v", command, tc.added, err)
+				}
+			}
+		})
+	}
 	if _, err := execute([]string{"check", config, rawPath, write("same", "Лимит одного файла — 8 МиБ включительно", "accept")}); err == nil || !strings.Contains(err.Error(), "отличаться") {
 		t.Fatal("тот же statement — отказ", err)
 	}
@@ -1208,6 +1221,22 @@ func TestAcceptNarrowed(t *testing.T) {
 	bad := filepath.Join(base, "v3.json")
 	writeFixture(t, bad, []byte(`{"version":3,"decision_id":"x","base_index":"y","raw_sha256":"z","operations":[]}`))
 	runFail(t, "check", config, rawPath, bad)
+}
+
+func TestReplayLegacyNarrowing(t *testing.T) {
+	config, base := acceptedFixture(t)
+	candidate := candidateAt(t, base, "rules.md", "C001", "Лимит 8 МиБ включительно", 2, 2)
+	rawPath, _ := acceptedInputs(t, config, "legacy", []legacyCandidate{candidate})
+	raw := readFixture(t, rawPath)
+	decision := acceptedDecisionV2{2, "legacy", acceptedRead(t, config).Head, digest(raw), []acceptedOperationV2{{
+		"accept", []string{}, []acceptedTargetV2{{"C001", "Лимит", "Проверить границу", "Лимит 99 МиБ"}}, "Прежний пакет",
+	}}}
+	ledger := acceptedLedgerV2{2, []acceptedCommitV2{{string(raw), string(legacyMarshal(t, decision)), []string{}, true}}}
+	writeFixture(t, filepath.Join(base, "runs", acceptedFile), legacyMarshal(t, ledger))
+	state := acceptedRead(t, config)
+	if len(state.Records) != 1 || state.Records[0].Requirement.Statement != "Лимит 99 МиБ" {
+		t.Fatal("чтение старого журнала должно воспроизводить принятую запись", state.Records)
+	}
 }
 
 // tool-spec §55: moving an unchanged file between specs and references makes the index stale; a version 1 ledger
@@ -1269,6 +1298,95 @@ func TestReferenceGroupFreshness(t *testing.T) {
 	}
 	writeFixture(t, filepath.Join(base, "runs", acceptedFile), []byte(`{"version":4,"commits":[]}`))
 	runFail(t, "reconcile", config)
+}
+
+func TestAcceptedReferenceOnlyContinuation(t *testing.T) {
+	for _, tc := range []struct {
+		name, action string
+		version      int
+		shift        bool
+	}{
+		{"explicit-keep", "keep", 3, false},
+		{"implicit-keep", "", 4, false},
+		{"explicit-relocate", "relocate", 3, true},
+		{"implicit-relocate", "", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, base := referenceFixture(t)
+			candidate := candidateAt(t, base, "rules.md", "C001", "Лимит 8 МиБ", 2, 2)
+			raw, decision := acceptedInputs(t, config, "initial", []legacyCandidate{candidate}, acceptOperation("accept", []string{}, "C001"))
+			runOK(t, "reconcile", config, raw, decision)
+			ledger := filepath.Join(base, "runs", acceptedFile)
+			before := readFixture(t, ledger)
+			head := acceptedRead(t, config).Head
+			cfg := string(readFixture(t, config))
+			cfg = strings.Replace(cfg, "specs: {paths: [rules.md]}", "specs: {paths: [clarification.md]}", 1)
+			cfg = strings.Replace(cfg, "references: {paths: [clarification.md]}", "references: {paths: [rules.md]}", 1)
+			writeFixture(t, config, []byte(cfg))
+			citations := []Citation{}
+			if tc.shift {
+				rules := filepath.Join(base, "source/rules.md")
+				writeFixture(t, rules, append([]byte("<!-- новая строка -->\n"), readFixture(t, rules)...))
+				citations = append(citations, candidateAt(t, base, "rules.md", "C001", "", 3, 3).Citations[0])
+			}
+			raw, decision = acceptedInputs(t, config, tc.name, []legacyCandidate{})
+			ops := []any{}
+			if tc.action != "" {
+				ops = append(ops, map[string]any{"action": tc.action, "previous": []string{"REQ-AI-001"}, "targets": []any{}, "reason": "Текст нормы не изменился", "citations": citations})
+			}
+			writeFixture(t, decision, legacyMarshal(t, map[string]any{
+				"version": tc.version, "decision_id": tc.name, "base_index": head,
+				"raw_sha256": digest(readFixture(t, raw)), "operations": ops,
+			}))
+			for _, command := range []string{"check", "reconcile"} {
+				if _, err := execute([]string{command, config, raw, decision}); err == nil || !strings.Contains(err.Error(), "REQ-AI-001") || !strings.Contains(err.Error(), "references") {
+					t.Errorf("%s: ожидается отказ с ID нормы и причиной: %v", command, err)
+				}
+			}
+			if !bytes.Equal(before, readFixture(t, ledger)) {
+				t.Fatal("отклонённый пакет изменил журнал")
+			}
+		})
+	}
+}
+
+func TestReplayReferenceOnlyNormIsStale(t *testing.T) {
+	config, base := referenceFixture(t)
+	candidate := candidateAt(t, base, "rules.md", "C001", "Лимит 8 МиБ", 2, 2)
+	raw, decision := acceptedInputs(t, config, "initial", []legacyCandidate{candidate}, acceptOperation("accept", []string{}, "C001"))
+	runOK(t, "reconcile", config, raw, decision)
+
+	// A pre-fix binary accepted this package after the existing file became a reference.
+	ledgerPath := filepath.Join(base, "runs", acceptedFile)
+	ledger, err := decodeLedger(readFixture(t, ledgerPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(readFixture(t, config))
+	cfg = strings.Replace(cfg, "specs: {paths: [rules.md]}", "specs: {paths: [clarification.md]}", 1)
+	cfg = strings.Replace(cfg, "references: {paths: [clarification.md]}", "references: {paths: [rules.md]}", 1)
+	writeFixture(t, config, []byte(cfg))
+	raw, decision = acceptedInputs(t, config, "old-keep", []legacyCandidate{}, acceptOperation("keep", []string{"REQ-AI-001"}))
+	ledger.Commits = append(ledger.Commits, acceptedCommit{
+		Raw: string(readFixture(t, raw)), Decision: string(readFixture(t, decision)),
+		References: []string{"rules.md"}, Classified: true, Relocated: []relocatedNorm{},
+	})
+	writeFixture(t, ledgerPath, legacyMarshal(t, ledger))
+
+	view := runOK(t, "reconcile", config).(map[string]any)
+	if view["freshness"] != "stale" || len(view["records"].([]AcceptedRecord)) != 1 {
+		t.Fatalf("старый журнал доступен для чтения, но индекс устарел: %v", view["freshness"])
+	}
+	runFail(t, "index", config)
+	runFail(t, "prepare", config, "invalid-anchor")
+
+	candidate = candidateAt(t, base, "clarification.md", "C001", "Лимит 8 МиБ", 2, 2)
+	repair := acceptOperation("reanchor", []string{"REQ-AI-001"}, "C001")
+	repair.Targets[0].Title, repair.Targets[0].Verification = "", ""
+	raw, decision = acceptedInputs(t, config, "fixed", []legacyCandidate{candidate}, repair)
+	runOK(t, "reconcile", config, raw, decision)
+	runOK(t, "index", config)
+	runOK(t, "prepare", config, "valid-anchor")
 }
 
 // REQ-SA-052: вопросы к ТЗ — блоки Q в declared-профиле и unresolved принятых норм, раздел на карте корпуса.

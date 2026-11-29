@@ -20,7 +20,8 @@ func reviewedFixture(t *testing.T, runtime bool) (string, string, TaskBatch) {
 	t.Helper()
 	config, base := fixture(t)
 	if runtime {
-		writeFixture(t, config, bytes.Replace(readFixture(t, config), []byte("runtime: {kind: none}"), []byte("runtime: {kind: go, paths: ['.'], tests: [], timeout_seconds: 30}"), 1))
+		// Each fixture uses an empty Go build cache (see TestActualRuntime).
+		writeFixture(t, config, bytes.Replace(readFixture(t, config), []byte("runtime: {kind: none}"), []byte("runtime: {kind: go, paths: ['.'], tests: [], timeout_seconds: 120}"), 1))
 	}
 	batch := runOK(t, "prepare", config, "review").(TaskBatch)
 	for _, task := range batch.Tasks {

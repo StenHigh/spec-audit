@@ -18,7 +18,9 @@ import (
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 const markdownProfile = "requirements/1;goldmark/1.8.6;protocol/1"
@@ -75,13 +77,31 @@ func parseRequirements(path string, source []byte) ([]Requirement, error) {
 	return reqs, err
 }
 
+// emptyHeadingPositions retains the source location Goldmark omits for empty ATX headings.
+type emptyHeadingPositions struct {
+	parser.BlockParser
+	offsets map[*ast.Heading]int
+}
+
+func (p emptyHeadingPositions) Open(parent ast.Node, reader text.Reader, context parser.Context) (ast.Node, parser.State) {
+	_, segment := reader.PeekLine()
+	node, state := p.BlockParser.Open(parent, reader, context)
+	if heading, ok := node.(*ast.Heading); ok && heading.Lines().Len() == 0 {
+		p.offsets[heading] = segment.Start
+	}
+	return node, state
+}
+
 // parseSpec reads the declared blocks of one spec file: REQ norms (§4) and Q questions (§68) share the block rules.
 func parseSpec(path string, source []byte) ([]Requirement, []SpecQuestion, error) {
 	result, questions := []Requirement{}, []SpecQuestion{}
 	if !utf8.Valid(source) {
 		return result, questions, fmt.Errorf("Markdown не UTF-8: %s", path)
 	}
-	tree := goldmark.New(goldmark.WithExtensions(extension.GFM)).Parser().Parse(text.NewReader(source))
+	// Run our position-recording wrapper just before Goldmark's default ATX parser (priority 600).
+	positions := emptyHeadingPositions{parser.NewATXHeadingParser(), make(map[*ast.Heading]int)}
+	tree := goldmark.New(goldmark.WithExtensions(extension.GFM),
+		goldmark.WithParserOptions(parser.WithBlockParsers(util.Prioritized(positions, 599)))).Parser().Parse(text.NewReader(source))
 	lines := strings.Split(strings.TrimSuffix(string(source), "\n"), "\n")
 	lineAt := func(pos int) int { return bytes.Count(source[:pos], []byte("\n")) + 1 }
 	for node := tree.FirstChild(); node != nil; node = node.NextSibling() {
@@ -115,7 +135,11 @@ func parseSpec(path string, source []byte) ([]Requirement, []SpecQuestion, error
 		}
 		for sibling := node.NextSibling(); sibling != nil; sibling = sibling.NextSibling() {
 			if next, ok := sibling.(*ast.Heading); ok && next.Level <= 3 {
-				end = lineAt(next.Lines().At(0).Start) - 1
+				offset := positions.offsets[next]
+				if next.Lines().Len() > 0 {
+					offset = next.Lines().At(0).Start
+				}
+				end = lineAt(offset) - 1
 				break
 			}
 			paragraph, ok := sibling.(*ast.Paragraph)

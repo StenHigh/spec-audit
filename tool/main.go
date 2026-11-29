@@ -32,8 +32,6 @@ import (
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
-
-	dist "github.com/StenHigh/spec-audit"
 )
 
 const (
@@ -136,6 +134,13 @@ type IncrementalPlan struct {
 	// incremental-N tasks (§51.5); absent — the §50 form of runs prepared before 0.1.39, one task pair per CONFIG
 	// scope with its reassessed norms. Reading a run must rebuild the tasks the way they were prepared.
 	Grouping string `json:"grouping,omitempty"`
+	// ContradictionCode preserves the §44.1 provenance for each carried known defect.
+	ContradictionCode map[string]ContradictionEvidence `json:"contradiction_code,omitempty"`
+}
+
+type ContradictionEvidence struct {
+	Adopted []int      `json:"adopted"`         // indexes into CarriedVerdict.Code
+	Other   []Citation `json:"other,omitempty"` // the contradicting role's lines the host did not adopt
 }
 
 const incrementalGrouping = "incremental"
@@ -660,18 +665,36 @@ func sourceRanges(req Requirement) []string {
 	return ranges
 }
 
-func lineQuote(data []byte, start, end int) (string, error) {
+func validateQuoteSource(data []byte) error {
 	if !utf8.Valid(data) {
-		return "", errors.New("цитируемый источник должен быть UTF-8")
+		return errors.New("цитируемый источник должен быть UTF-8")
 	}
 	if len(data) == 0 {
-		return "", errors.New("пустой источник не содержит строк")
+		return errors.New("пустой источник не содержит строк")
 	}
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	if start < 1 || end < start || end > len(lines) {
+	return nil
+}
+
+func lineQuote(data []byte, start, end int) (string, error) {
+	if err := validateQuoteSource(data); err != nil {
+		return "", err
+	}
+	if start < 1 || end < start {
 		return "", errQuoteRange
 	}
-	return strings.TrimSuffix(strings.Join(lines[start-1:end], "\n"), "\r"), nil
+	from, to, number := 0, 0, 0
+	for line := range bytes.Lines(data) {
+		number++
+		to += len(line)
+		if number < start {
+			from = to
+		}
+		if number == end {
+			quote := bytes.TrimSuffix(data[from:to], []byte("\n"))
+			return string(bytes.TrimSuffix(quote, []byte("\r"))), nil
+		}
+	}
+	return "", errQuoteRange
 }
 
 func snapshot(cfg Config) (Manifest, error) {
@@ -1072,7 +1095,7 @@ func (c *sourceCache) quote(file SourceFile, start, end int) (string, error) {
 		if digest(data) != file.SHA256 {
 			return "", errors.New("снимок источников изменился")
 		}
-		if _, err := lineQuote(data, 1, 1); err != nil {
+		if err := validateQuoteSource(data); err != nil {
 			return "", fmt.Errorf("%w: %v", errQuoteRange, err)
 		}
 		lines = strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
@@ -1138,6 +1161,10 @@ func oneOf(value string, values ...string) bool {
 }
 
 func atomicWrite(root *os.Root, path string, data []byte, mode os.FileMode) error {
+	return atomicWriteContext(context.Background(), root, path, data, mode)
+}
+
+func atomicWriteContext(ctx context.Context, root *os.Root, path string, data []byte, mode os.FileMode) error {
 	tmp := ".tmp-" + rand.Text()
 	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
@@ -1163,6 +1190,9 @@ func atomicWrite(root *os.Root, path string, data []byte, mode os.FileMode) erro
 		return err
 	}
 	defer dir.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return publishPreparedFile(root, tmp, path, dir)
 }
 
@@ -1703,7 +1733,7 @@ func executeCommand(args []string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return runUpdate(&http.Client{Timeout: releaseTimeout}, releaseBaseURL, exe, version, releasePublicKeyHex)
+		return runUpdate(processContext, &http.Client{Timeout: releaseTimeout}, releaseBaseURL, exe, version, releasePublicKeyHex)
 	}
 	if len(args) < 3 {
 		return nil, errors.New(usage)
@@ -1749,43 +1779,11 @@ func executeCommand(args []string) (any, error) {
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	if command == "prepare" {
-		// tool-spec §44.5: a run exists once manifest.json does; a directory the host pre-created for its own files is fine.
-		if err := ensureRetention(cfg); err != nil {
-			return nil, err
-		}
-		if _, err := reports.Lstat(runID + "/manifest.json"); err == nil || !os.IsNotExist(err) {
-			return nil, errors.New("run уже существует; prepare не перезаписывает его")
-		}
-	}
-	var m Manifest
-	fresh := true
-	if command == "prepare" {
-		m, err = snapshot(cfg)
+		batch, err := prepareRun(reports, cfg, args[1], runID, sinceRun)
 		if err != nil {
 			return nil, err
 		}
-		if len(m.Requirements) == 0 {
-			return nil, errors.New("нет объявленных требований; это не доказательство отсутствия обязанностей")
-		}
-		scopeAdvisories(m)
-		if sinceRun != "" {
-			plan, err := incrementalPlan(reports, sinceRun, m)
-			if err != nil {
-				return nil, err
-			}
-			m.Incremental = plan
-		}
-		// Check serialized bounds before publishing a new run directory.
-		body, err := json.MarshalIndent(m, "", "  ")
-		if err != nil || len(body)+1 > maxState {
-			return nil, errors.New("manifest превышает 32 MiB")
-		}
-		if err := checkStateSize(newState(m)); err != nil {
-			return nil, err
-		}
-		if err := reports.MkdirAll(runID, 0700); err != nil {
-			return nil, err
-		}
+		return batch, nil
 	}
 	if err := noSymlinks(reports, runID); err != nil {
 		return nil, err
@@ -1806,87 +1804,38 @@ func executeCommand(args []string) (any, error) {
 	} else if journal, err = prepareToolVersion(run, command, version); err != nil {
 		return nil, err
 	}
-	if journal != nil && command != "prepare" {
+	if journal != nil {
 		warnVersionDrift(run, version)
 	}
-	var state State
-	if command == "prepare" {
-		state = newState(m)
-		if err := run.MkdirAll("results", 0700); err != nil {
-			return nil, err
-		}
-		if err := captureSources(reports, run, m); err != nil {
-			return nil, err
-		}
-		if err := writeJSON(run, "manifest.json", m, 0400); err != nil {
-			return nil, err
-		}
-		if err := saveState(run, state, journal); err != nil {
-			return nil, err
-		}
-		if err := run.MkdirAll("dispatch", 0700); err != nil {
-			return nil, err
-		}
-		if err := writeJSON(run, "dispatch/files.json", m.Files, 0600); err != nil {
-			return nil, err
-		}
-		// tool-spec §61: the role's copy of the same list — one line per file, no hashes — costs a fraction of the JSON to read.
-		if err := atomicWrite(run, "dispatch/files.txt", filesListing(m.Files), 0600); err != nil {
-			return nil, err
-		}
-		protocol, err := fs.ReadFile(dist.Files, protocolPath)
-		if err != nil {
-			return nil, err
-		}
-		if err := atomicWrite(run, "dispatch/protocol.txt", protocol, 0600); err != nil {
-			return nil, err
-		}
-		slog.Debug("dispatch: список файлов и протокол", "files", len(m.Files), "protocol_bytes", len(protocol))
-		prompt, err := newDispatchPrompt(args[1], cfg, runID)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range state.Entries {
-			if err := writeDispatch(run, entry.Task, prompt, m.Incremental); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		data, err := readRoot(run, "manifest.json", maxState)
-		if err != nil {
-			return nil, err
-		}
-		if err := strictJSON(data, &m); err != nil {
-			return nil, err
-		}
-		current, snapshotErr := snapshot(cfg)
-		fresh = snapshotErr == nil && current.SnapshotID == m.SnapshotID
-		observation := observeSnapshot(cfg, m, current, snapshotErr)
-		m.observation = &observation
-		if !fresh && !readOnly {
-			return nil, errors.New("снимок stale; нужен новый run")
-		}
-		m.Config.ProjectRoot, m.Config.ReportsDir = cfg.ProjectRoot, cfg.ReportsDir
-		if m.Config.External != nil && cfg.External != nil {
-			ext := *m.Config.External
-			ext.Input = cfg.External.Input
-			ext.CodeRoot = cfg.External.CodeRoot
-			m.Config.External = &ext
-		}
-		state, err = readRunState(run, m, fresh)
-		if err != nil {
-			return nil, err
-		}
+	var m Manifest
+	manifestRaw, err := readRoot(run, "manifest.json", maxState)
+	if err != nil {
+		return nil, err
+	}
+	if err := strictJSON(manifestRaw, &m); err != nil {
+		return nil, err
+	}
+	observed, snapshotErr := snapshot(cfg)
+	fresh := snapshotErr == nil && observed.SnapshotID == m.SnapshotID
+	observation := observeSnapshot(cfg, m, observed, snapshotErr)
+	m.observation = &observation
+	if !fresh && !readOnly {
+		return nil, errors.New("снимок stale; нужен новый run")
+	}
+	m.Config.ProjectRoot, m.Config.ReportsDir = cfg.ProjectRoot, cfg.ReportsDir
+	if m.Config.External != nil && cfg.External != nil {
+		ext := *m.Config.External
+		ext.Input = cfg.External.Input
+		ext.CodeRoot = cfg.External.CodeRoot
+		m.Config.External = &ext
+	}
+	state, err := readRunState(run, m, fresh)
+	if err != nil {
+		return nil, err
 	}
 	switch command {
-	case "prepare", "tasks":
-		batch := TaskBatch{RunID: runID, SnapshotID: m.SnapshotID, ProjectRoot: cfg.ProjectRoot, Runtime: cfg.Runtime, Tasks: pending(state), Files: m.Files, SDK: sdkRecordsFor(cfg.ReportsDir, runID, state.SDK), Incremental: incrementalSummary(m)}
-		batch.Expected, batch.Submitted = len(state.Entries), len(state.Entries)-len(batch.Tasks)
-		batch.DeliveryComplete, batch.PendingIDs = len(batch.Tasks) == 0, []string{}
-		for _, task := range batch.Tasks {
-			batch.PendingIDs = append(batch.PendingIDs, task.TaskID)
-		}
-		return batch, nil
+	case "tasks":
+		return taskBatch(cfg, runID, m, state), nil
 	case "status":
 		view, err := reviewContext(reports, run, runID, m, state, fresh, cfg.Related)
 		if err != nil {
@@ -2202,6 +2151,11 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 		return nil, fmt.Errorf("since: run %s недоступен: %w", sinceRun, err)
 	}
 	defer prev.Close()
+	unlock, err := lockBaselineRead(reports, sinceRun)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	var prevManifest Manifest
 	data, err := readRoot(prev, "manifest.json", maxState)
 	if err != nil {
@@ -2210,11 +2164,8 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 	if err := strictJSON(data, &prevManifest); err != nil {
 		return nil, fmt.Errorf("since: manifest run %s: %w", sinceRun, err)
 	}
-	var prevState State
-	if data, err = readRoot(prev, "state.json", maxState); err != nil {
-		return nil, fmt.Errorf("since: state run %s: %w", sinceRun, err)
-	}
-	if err := strictJSON(data, &prevState); err != nil {
+	prevState, err := readRunState(prev, prevManifest, false)
+	if err != nil {
 		return nil, fmt.Errorf("since: state run %s: %w", sinceRun, err)
 	}
 	if len(pending(prevState)) != 0 {
@@ -2227,14 +2178,11 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 	if len(journal.Records) == 0 {
 		return nil, fmt.Errorf("since: run %s без решения хоста", sinceRun)
 	}
-	// The latest decision with the roles' evidence merged in — the verdicts the host actually recorded.
-	record, err := validateReview([]byte(journal.Records[len(journal.Records)-1]), sinceRun, prevManifest, &prevState, false)
-	if err != nil {
-		record, err = validateReview([]byte(journal.Records[len(journal.Records)-1]), sinceRun, prevManifest, nil, false)
-		if err != nil {
-			return nil, fmt.Errorf("since: решение run %s: %w", sinceRun, err)
-		}
+	review := summarizeReviews(sinceRun, prevManifest, prevState, false, journal)
+	if !review.Complete {
+		return nil, fmt.Errorf("since: основание решения run %s устарело; требуется новое решение хоста", sinceRun)
 	}
+	contradictions := contradictionCitations(reports, sinceRun, prevManifest, prevState, journal, review)
 	prevKeys := map[string]string{}
 	for _, req := range prevManifest.Requirements {
 		prevKeys[req.ID] = sameNorm(req)
@@ -2248,7 +2196,7 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 		currentFiles[file.Path] = file
 	}
 	verdicts := map[string]Assessment{}
-	for _, a := range record.Assessments {
+	for _, a := range review.Latest.Assessments {
 		verdicts[a.RequirementID] = a
 	}
 	// §51.1/§66/§72: a verification gap may have closed only when a tests file the decided verdict cites changed, or a
@@ -2308,7 +2256,7 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 		quote, err := lineQuote(data, c.LineStart, c.LineEnd)
 		return err == nil && quote == c.Quote
 	}
-	plan := &IncrementalPlan{SinceRun: sinceRun, ReviewID: record.ReviewID, Assessed: []string{}, Carried: []CarriedVerdict{}, Reasons: map[string]string{}, Grouping: incrementalGrouping}
+	plan := &IncrementalPlan{SinceRun: sinceRun, ReviewID: review.Latest.ReviewID, Assessed: []string{}, Carried: []CarriedVerdict{}, Reasons: map[string]string{}, Grouping: incrementalGrouping}
 	for _, req := range m.Requirements {
 		verdict, decided := verdicts[req.ID]
 		reason := ""
@@ -2370,9 +2318,35 @@ func incrementalPlan(reports *os.Root, sinceRun string, m Manifest) (*Incrementa
 		// §52.1: a contradicted verdict whose cited lines still stand is carried as a known defect — a test cannot fix
 		// a contradiction and the contradicting lines have not moved — and is counted separately everywhere; it returns
 		// to the roles the moment any of its cited lines changes («changed» above).
-		plan.Carried = append(plan.Carried, CarriedVerdict{req.ID, verdict.Specification, verdict.Implementation, verdict.Assertion, verdict.Statement, limitations, verdict.Spec, verdict.Code, verdict.Tests, files, verdict.Implementation == "contradicted"})
+		knownDefect := verdict.Implementation == "contradicted"
+		plan.Carried = append(plan.Carried, CarriedVerdict{req.ID, verdict.Specification, verdict.Implementation, verdict.Assertion, verdict.Statement, limitations, verdict.Spec, verdict.Code, verdict.Tests, files, knownDefect})
+		if knownDefect {
+			if plan.ContradictionCode == nil {
+				plan.ContradictionCode = map[string]ContradictionEvidence{}
+			}
+			adopted := map[Citation]bool{}
+			confirmed := map[Citation]bool{}
+			for _, c := range contradictions[req.ID] {
+				if file, ok := currentFiles[c.Path]; ok && file.Kind == "code" && quoteHolds(c) {
+					confirmed[c] = true
+				}
+			}
+			evidence := ContradictionEvidence{Adopted: []int{}}
+			for i, c := range verdict.Code {
+				if confirmed[c] && !adopted[c] {
+					evidence.Adopted = append(evidence.Adopted, i)
+					adopted[c] = true
+				}
+			}
+			for _, c := range contradictions[req.ID] {
+				if confirmed[c] && !adopted[c] {
+					evidence.Other = append(evidence.Other, c)
+				}
+			}
+			plan.ContradictionCode[req.ID] = evidence
+		}
 	}
-	slog.Info("prepare: инкрементальный run", "since", sinceRun, "review_id", record.ReviewID, "assessed", len(plan.Assessed), "carried", len(plan.Carried))
+	slog.Info("prepare: инкрементальный run", "since", sinceRun, "review_id", review.Latest.ReviewID, "assessed", len(plan.Assessed), "carried", len(plan.Carried))
 	return plan, nil
 }
 
@@ -2438,6 +2412,9 @@ func readRunState(run *os.Root, m Manifest, fresh bool) (State, error) {
 				return State{}, errors.New("сохранённый raw не совпадает с hash/state")
 			}
 		}
+	}
+	if err := validateContradictionCode(m, sources); err != nil {
+		return State{}, err
 	}
 	if err := verifySDKRecords(run, savedState.SDK); err != nil {
 		return State{}, err

@@ -803,6 +803,9 @@ func validateBundle(b evidenceBundle) error {
 		if err := strictJSON(b.Objects[f.SHA256], &m); err != nil {
 			return err
 		}
+		if err := validateContradictionCode(m, nil); err != nil {
+			return err
+		}
 		if !oneOf(m.Config.SourceRetention, "", "archive", "citations") || citationRetention(m.Config) != citations {
 			return errors.New("bundle: режим run не совпадает с CONFIG")
 		}

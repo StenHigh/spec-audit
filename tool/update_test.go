@@ -4,10 +4,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type countingTransport struct {
@@ -101,6 +104,46 @@ func TestNewerVersion(t *testing.T) {
 		if (err != nil) != tc.fail || newer != tc.newer {
 			t.Fatalf("%s → %s: newer=%v err=%v", tc.cur, tc.cand, newer, err)
 		}
+	}
+}
+
+type updateTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f updateTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUpdateCancelsDownload(t *testing.T) {
+	release := newTestRelease(t, "0.1.1", []byte("new-binary"), nil)
+	exe := filepath.Join(t.TempDir(), binaryName)
+	writeFixture(t, exe, []byte("old-binary"))
+	server := httptest.NewServer(http.FileServer(http.Dir(release.dir)))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	started := make(chan struct{})
+	client := server.Client()
+	original := client.Transport
+	client.Transport = updateTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if oneOf(filepath.Base(req.URL.Path), releaseManifestName, releaseSigName) {
+			return original.RoundTrip(req)
+		}
+		close(started)
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(500 * time.Millisecond):
+			return nil, errors.New("download did not receive cancellation")
+		}
+	})
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	result, err := runUpdate(ctx, client, server.URL, exe, "0.1.0", release.pubHex)
+	if !errors.Is(err, context.Canceled) || result != nil || string(readFixture(t, exe)) != "old-binary" {
+		t.Fatalf("cancelled download changed result or executable: %v, %v", result, err)
 	}
 }
 
@@ -214,7 +257,7 @@ func TestUpdate(t *testing.T) {
 			if tc.noKey {
 				pubHex = ""
 			}
-			got, err := runUpdate(client, srv.URL, target, tc.current, pubHex)
+			got, err := runUpdate(t.Context(), client, srv.URL, target, tc.current, pubHex)
 			if (err != nil) != tc.fail {
 				t.Fatalf("err=%v got=%v", err, got)
 			}

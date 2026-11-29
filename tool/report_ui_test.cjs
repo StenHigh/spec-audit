@@ -3,11 +3,14 @@
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {chromium} = require(process.env.SPEC_AUDIT_PLAYWRIGHT || 'playwright');
 const html = fs.readFileSync(process.argv[2], 'utf8');
 assert(html.includes('<title>spec-audit — ui-fixture</title>'), 'Expected synthetic UI fixture');
 
 (async () => {
+  const screenshotDir = process.env.SPEC_AUDIT_UI_SCREENSHOT_DIR || os.tmpdir();
   const browser = await chromium.launch({headless:true, executablePath:process.env.SPEC_AUDIT_CHROMIUM});
   try {
     const context = await browser.newContext({viewport:{width:1280,height:1000}});
@@ -127,7 +130,7 @@ assert(html.includes('<title>spec-audit — ui-fixture</title>'), 'Expected synt
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'page overflows mobile viewport');
     await page.selectOption('#theme', 'dark');
     assert.equal(await background(), dark);
-    await page.locator('#charts').screenshot({path:process.env.SPEC_AUDIT_UI_SCREENSHOT || '/private/tmp/spec-audit-ui-preview.png'});
+    await page.locator('#charts').screenshot({path:process.env.SPEC_AUDIT_UI_SCREENSHOT || path.join(screenshotDir, 'spec-audit-ui-preview.png')});
 
     // The published corpus uses the same local kit and remains script-free.
     if (process.argv[3]) {
@@ -137,11 +140,11 @@ assert(html.includes('<title>spec-audit — ui-fixture</title>'), 'Expected synt
       assert.equal(await corpus.locator('script').count(), 0);
       assert.equal(await corpus.locator('a[href$="/p1/report.html"]').count(), 0);
       assert.equal(await corpus.locator('a[href$="/p2/report.html"]').count(), 1);
-      await corpus.screenshot({path:'/private/tmp/spec-audit-corpus-desktop.png', fullPage:true});
+      await corpus.screenshot({path:path.join(screenshotDir, 'spec-audit-corpus-desktop.png'), fullPage:true});
       await corpus.setViewportSize({width:375,height:900});
       await corpus.evaluate(() => {for (const e of document.querySelectorAll('details')) e.open = true;});
       assert(await corpus.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'corpus overflows mobile viewport');
-      await corpus.screenshot({path:'/private/tmp/spec-audit-corpus-mobile.png', fullPage:true});
+      await corpus.screenshot({path:path.join(screenshotDir, 'spec-audit-corpus-mobile.png'), fullPage:true});
       await corpus.locator('nav a').first().focus();
       assert.equal(await corpus.evaluate(() => getComputedStyle(document.activeElement).outlineStyle), 'solid');
     }
