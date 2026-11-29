@@ -357,15 +357,7 @@ func overview(paths []string, controls ...*CorpusControlFile) (Overview, error) 
 				view.Totals.Opened += len(scope.Delta.Opened)
 				view.Totals.Worsened += len(scope.Delta.Worsened)
 			}
-			if scope.Drift != nil {
-				view.Totals.Drifted += scope.Drift.Assessed
-				if !scope.Drift.Current {
-					view.Totals.StaleScopes++
-				}
-			}
-			if scope.DriftUnchecked != "" {
-				view.Totals.Unchecked++
-			}
+			view.Totals.addDrift(scope)
 			g := scope.Decided.Gap
 			view.Totals.Gap.Total += g.Total
 			view.Totals.Gap.Implementation += g.Implementation
@@ -388,6 +380,19 @@ func overview(paths []string, controls ...*CorpusControlFile) (Overview, error) 
 	})
 	slog.Debug("overview: карта scope", "scopes", view.Totals.Scopes, "requirements", view.Totals.Requirements, "runs", view.Totals.Runs, "contradicted_code", len(view.ContradictedCode))
 	return view, nil
+}
+
+func (totals *OverviewTotals) addDrift(scope ScopeOverview) {
+	if scope.Drift == nil {
+		if scope.DriftUnchecked != "" {
+			totals.Unchecked++
+		}
+		return
+	}
+	totals.Drifted += scope.Drift.Assessed
+	if !scope.Drift.Current {
+		totals.StaleScopes++
+	}
 }
 
 // scopeOverview never fails the whole map for one scope: a stale or missing index is reported as its freshness/error.
@@ -463,10 +468,12 @@ func scopeOverview(path string, cfg Config) (ScopeOverview, []ContradictedCitati
 	}
 	var decidedCode []ContradictedCitation
 	decidedRuns := []RunOverview{}
+	var historyErrors []string
 	for _, runID := range runs {
 		run, code, err := runOverview(reports, runID, cfg, m, snapshotErr)
 		if err != nil {
 			slog.Debug("overview: run пропущен", "run_id", runID, "error", err.Error())
+			historyErrors = append(historyErrors, fmt.Sprintf("run %s: %v", runID, err))
 			continue
 		}
 		if newer(run, scope.Latest) {
@@ -540,6 +547,12 @@ func scopeOverview(path string, cfg Config) (ScopeOverview, []ContradictedCitati
 	if questions != nil {
 		scope.Questions = specQuestions(*questions, scope.Decided)
 	}
+	if len(historyErrors) > 0 {
+		if scope.Error != "" {
+			scope.Error += ". "
+		}
+		scope.Error += "Неполная история: " + strings.Join(historyErrors, "; ")
+	}
 	for _, c := range decidedCode {
 		c.Config = path
 		cited = append(cited, c)
@@ -586,16 +599,21 @@ func runOverview(reports *os.Root, runID string, cfg Config, current Manifest, s
 	if err := strictJSON(data, &m); err != nil {
 		return RunOverview{}, nil, err
 	}
-	var state State
-	if data, err = readRoot(run, "state.json", maxState); err != nil {
-		return RunOverview{}, nil, err
+	state, err := readRunState(run, m, false)
+	if err != nil {
+		return RunOverview{}, nil, fmt.Errorf("state.json: %w", err)
 	}
-	if err := strictJSON(data, &state); err != nil {
-		return RunOverview{}, nil, err
+	journal, err := readReviews(run, runID, m)
+	if err != nil {
+		return RunOverview{}, nil, fmt.Errorf("host-reviews.json: %w", err)
 	}
+	return describeRun(reports, run, runID, m, state, journal, cfg, current, snapshotErr)
+}
+
+func describeRun(reports, run *os.Root, runID string, m Manifest, state State, journal reviewJournal, cfg Config, current Manifest, snapshotErr error) (RunOverview, []ContradictedCitation, error) {
 	versions, err := readToolVersions(run)
 	if err != nil {
-		return RunOverview{}, nil, err
+		return RunOverview{}, nil, fmt.Errorf("tool-versions.json: %w", err)
 	}
 	view := RunOverview{External: m.External, RunID: runID, SnapshotCurrent: snapshotErr == nil && current.SnapshotID == m.SnapshotID, Implementation: map[string]int{}, Assertion: map[string]int{}, Contradicted: []string{}, Disagree: []string{}, Attention: []NormBrief{}, verdicts: map[string]NormBrief{}, keys: map[string]string{}}
 	titles := map[string]string{}
@@ -620,25 +638,12 @@ func runOverview(reports *os.Root, runID string, cfg Config, current Manifest, s
 	status := makeStatus(runID, m, state, view.SnapshotCurrent)
 	view.Freshness, view.SourceAvailability, view.FreshnessReason = status.Freshness, status.SourceAvailability, status.FreshnessReason
 	view.DeliveryComplete, view.Expected, view.Submitted = status.DeliveryComplete, status.Expected, status.Submitted
-	journal, err := readReviews(run, runID, m)
-	if err != nil {
-		return RunOverview{}, nil, err
-	}
 	summary := summarizeReviews(runID, m, state, view.SnapshotCurrent, journal)
 	view.HostReviewState, view.Form, view.HostReviewComplete = summary.State, summary.Form, summary.Complete
 	code := []ContradictedCitation{}
 	if summary.Latest != nil {
 		view.ReviewID = summary.Latest.ReviewID
-		// tool-spec §44.1: only the lines that back the contradiction — the roles that themselves found the norm
-		// contradicted plus the host's own citations — not a supporting role's context lines.
-		own := map[string][]Citation{}
-		if n := len(journal.Records); n > 0 {
-			if record, err := validateReview([]byte(journal.Records[n-1]), runID, m, nil, false); err == nil {
-				for _, a := range record.Assessments {
-					own[a.RequirementID] = a.Code
-				}
-			}
-		}
+		contradictions := contradictionCitations(reports, runID, m, state, journal, summary)
 		for _, a := range summary.Latest.Assessments {
 			view.Implementation[a.Implementation]++
 			view.Assertion[a.Assertion]++
@@ -652,28 +657,8 @@ func runOverview(reports *os.Root, runID string, cfg Config, current Manifest, s
 				continue
 			}
 			view.Contradicted = append(view.Contradicted, a.RequirementID)
-			seen := map[string]bool{}
-			add := func(c Citation) {
-				key := fmt.Sprintf("%s:%d-%d", c.Path, c.LineStart, c.LineEnd)
-				if !seen[key] {
-					seen[key] = true
-					code = append(code, ContradictedCitation{Path: c.Path, LineStart: c.LineStart, LineEnd: c.LineEnd, RunID: runID, RequirementID: a.RequirementID})
-				}
-			}
-			for _, entry := range state.Entries {
-				if entry.Result == nil {
-					continue
-				}
-				for _, ra := range entry.Result.Assessments {
-					if ra.RequirementID == a.RequirementID && ra.Implementation == "contradicted" {
-						for _, c := range ra.Code {
-							add(c)
-						}
-					}
-				}
-			}
-			for _, c := range own[a.RequirementID] {
-				add(c)
+			for _, c := range contradictions[a.RequirementID] {
+				code = append(code, ContradictedCitation{Path: c.Path, LineStart: c.LineStart, LineEnd: c.LineEnd, RunID: runID, RequirementID: a.RequirementID})
 			}
 		}
 	}
@@ -719,17 +704,18 @@ type CorpusFile struct {
 // corpus writes the static corpus page and answers the overview with the page path. OUT_HTML is the host's file:
 // it is written whole, never inside a run directory.
 func corpus(out string, paths []string, controls ...*CorpusControlFile) (any, error) {
+	absOut, err := corpusOutputPath(out, paths)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.OpenRoot(filepath.Dir(absOut))
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
 	view, err := overview(paths, controls...)
 	if err != nil {
 		return nil, err
-	}
-	absOut, err := filepath.Abs(out)
-	if err != nil {
-		return nil, err
-	}
-	// Links are computed from the canonical directory (reports_dir is canonical too), so /var vs /private/var never leaks in.
-	if dir, err := canonicalPath(filepath.Dir(absOut)); err == nil {
-		absOut = filepath.Join(dir, filepath.Base(absOut))
 	}
 	for i := range view.Scopes {
 		if d := view.Scopes[i].Decided; d != nil {
@@ -743,11 +729,50 @@ func corpus(out string, paths []string, controls ...*CorpusControlFile) (any, er
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(absOut, html, 0600); err != nil {
+	if err := atomicWrite(dir, filepath.Base(absOut), html, 0600); err != nil {
 		return nil, err
 	}
 	slog.Info("карта корпуса записана", "path", absOut, "scopes", view.Totals.Scopes)
 	return map[string]any{"html": absOut, "overview": view}, nil
+}
+
+func corpusOutputPath(out string, paths []string) (string, error) {
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		return "", err
+	}
+	// Resolve parent aliases before checking the workspace and building relative links.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	name := filepath.Base(abs)
+	abs = filepath.Join(parent, name)
+	for _, path := range paths {
+		cfg, err := loadConfig(path, true)
+		if err != nil {
+			return "", err
+		}
+		if within(cfg.ReportsDir, abs) && (parent != cfg.ReportsDir || strings.HasPrefix(name, ".")) {
+			return "", errors.New("corpus: файл вывода должен быть вне каталога запуска и служебных путей")
+		}
+	}
+	// A destination may belong to a run from a scope omitted from this map.
+	for dir := parent; filepath.Dir(dir) != dir; dir = filepath.Dir(dir) {
+		_, manifestErr := os.Lstat(filepath.Join(dir, "manifest.json"))
+		_, stateErr := os.Lstat(filepath.Join(dir, "state.json"))
+		if manifestErr == nil && stateErr == nil {
+			return "", errors.New("corpus: файл вывода должен быть вне каталога запуска")
+		}
+	}
+	if info, err := os.Lstat(abs); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", errors.New("corpus: файл вывода должен быть обычным файлом")
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return abs, nil
 }
 
 func renderCorpus(view Overview) ([]byte, error) {

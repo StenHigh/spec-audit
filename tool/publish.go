@@ -391,7 +391,7 @@ func loadPublicationRun(store publishStore, s savedPublicationRun, historical bo
 		return s, err
 	}
 	summary := summarizeReviews(s.ID, s.Manifest, state, false, journal)
-	v, code, err := runOverview(reports, s.ID, store.Config, current, snapshotErr)
+	v, code, err := describeRun(reports, run, s.ID, s.Manifest, state, journal, store.Config, current, snapshotErr)
 	if err != nil {
 		return s, err
 	}
@@ -689,7 +689,6 @@ func publicationOverview(stores []publishStore, runID string, control *CorpusCon
 				root.Close()
 				if scope.Drift != nil {
 					scope.DriftUnchecked = ""
-					view.Totals.Drifted += scope.Drift.Assessed
 				}
 			}
 			for _, c := range chosen.Code {
@@ -706,12 +705,7 @@ func publicationOverview(stores []publishStore, runID string, control *CorpusCon
 			view.Totals.Gap.Implementation += v.Gap.Implementation
 			view.Totals.Gap.Verification += v.Gap.Verification
 			view.Totals.Gap.Specification += v.Gap.Specification
-			if scope.DriftUnchecked != "" {
-				view.Totals.Unchecked++
-			}
-			if v.Freshness == "stale" {
-				view.Totals.StaleScopes++
-			}
+			view.Totals.addDrift(scope)
 		} else {
 			scope.Error = "Аудит не завершён: полного сохранённого отчёта нет."
 		}

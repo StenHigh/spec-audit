@@ -10,7 +10,7 @@
 
 ## Стек
 
-- Go 1.27.0, стандартная библиотека, Goldmark для Markdown и `go.yaml.in/yaml/v3` для YAML; точные версии — [go.mod](../go.mod).
+- Go 1.27.4, стандартная библиотека, Goldmark для Markdown и `go.yaml.in/yaml/v3` для YAML; точные версии — [go.mod](../go.mod).
 - Локальный CLI для macOS/Linux (`darwin/arm64`, `linux/amd64`); файловое состояние, без сервера и базы данных. Поставка — подписанный GitHub Release (`install.sh`, `spec-audit update`, Ed25519-манифест); audit-skill встроен в бинарник и ставится `skill install|update` ([§18](../docs/tool-spec.md#18-поставка-версия-обновление-и-установка-skill)).
 - HTML/CSS/JavaScript встроены в бинарник; отчёту не нужны сеть и сервер.
 - PHP — только проектный SDK в проверенном Docker-контейнере. `php-facts` — `syntax_only`; `php-typed` — PHPStan/Larastan-факты по [контракту](../docs/php-sdk-contract.md), подсказки для ролей и HTML, не связи.

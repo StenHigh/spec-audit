@@ -580,7 +580,13 @@ func TestConfigurationAndIndex(t *testing.T) {
 	for _, check := range []struct {
 		data, want string
 		start, end int
-	}{{"a\n\nb\n", "", 2, 2}, {"a\r\nb\r\n", "a\r\nb", 1, 2}} {
+	}{
+		{"a\n\nb\n", "", 2, 2},
+		{"a\r\nb\r\n", "a\r\nb", 1, 2},
+		{"\n", "", 1, 1},
+		{"a\n\n", "a\n", 1, 2},
+		{"a\nb", "b", 2, 2},
+	} {
 		got, err := lineQuote([]byte(check.data), check.start, check.end)
 		if err != nil || got != check.want {
 			t.Fatal("CRLF/empty quote")
@@ -1040,6 +1046,34 @@ func TestPrepareEmptyDirAndTypedJSONError(t *testing.T) {
 	}
 }
 
+func TestPrepareRetriesIncompletePublication(t *testing.T) {
+	for _, blocked := range []string{"state.json", "dispatch/files.txt"} {
+		t.Run(blocked, func(t *testing.T) {
+			config, base := fixture(t)
+			runDir := filepath.Join(base, "runs", "incomplete")
+			hostNote := filepath.Join(runDir, "host-note.txt")
+			writeFixture(t, hostNote, []byte("keep"))
+			occupied := filepath.Join(runDir, blocked)
+			if err := os.MkdirAll(occupied, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runFail(t, "prepare", config, "incomplete")
+			if _, err := os.Stat(filepath.Join(runDir, "manifest.json")); !os.IsNotExist(err) {
+				t.Fatalf("unready run has a manifest: %v", err)
+			}
+			if err := os.Remove(occupied); err != nil {
+				t.Fatal(err)
+			}
+			batch := runOK(t, "prepare", config, "incomplete").(TaskBatch)
+			recovered := runOK(t, "tasks", config, "incomplete").(TaskBatch)
+			if !reflect.DeepEqual(batch, recovered) || string(readFixture(t, hostNote)) != "keep" {
+				t.Fatal("retry changed the task batch or host files")
+			}
+			runFail(t, "prepare", config, "incomplete")
+		})
+	}
+}
+
 // tool-spec §45: corpus renders one static page over several scopes and links each decided run's report.
 func TestCorpus(t *testing.T) {
 	config, base := fixture(t)
@@ -1076,6 +1110,40 @@ func TestCorpus(t *testing.T) {
 		t.Fatal("GAP по классам", g, len(decided.Attention))
 	}
 	runFail(t, "corpus", out)
+}
+
+func TestCorpusOutputBoundary(t *testing.T) {
+	config, base := fixture(t)
+	runOK(t, "prepare", config, "boundary")
+	cfg, err := loadConfig(config, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(cfg.ReportsDir, "boundary")
+	alias := filepath.Join(base, "run-alias")
+	if err := os.Symlink(runDir, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{runDir, alias} {
+		if _, err := corpusOutputPath(filepath.Join(dir, "map.html"), []string{config}); err == nil {
+			t.Fatalf("destination inside a run was allowed: %s", dir)
+		}
+	}
+	if _, err := corpusOutputPath(filepath.Join(runDir, "map.html"), nil); err == nil {
+		t.Fatal("destination inside an unlisted run was allowed")
+	}
+	protected := filepath.Join(runDir, "state.json")
+	prior := readFixture(t, protected)
+	runFail(t, "corpus", protected, config)
+	if !bytes.Equal(prior, readFixture(t, protected)) {
+		t.Fatal("corpus changed protected state")
+	}
+	out := filepath.Join(base, "map.html")
+	writeFixture(t, out, []byte("previous map"))
+	runOK(t, "corpus", out, config)
+	if !bytes.Contains(readFixture(t, out), []byte("карта корпуса")) {
+		t.Fatal("corpus did not replace the host map")
+	}
 }
 
 // tool-spec §47: the corpus delta compares the two latest decided runs of a scope norm by norm; baseline_run pins it.

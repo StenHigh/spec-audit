@@ -531,24 +531,74 @@ func verifyCodeBasis(cfg Config, raw []byte, files []SourceFile, data map[string
 	if requestedRepository != repository && (remoteErr != nil || basis["repository"] != strings.TrimSpace(string(remote))) {
 		return errors.New("code_basis.repository не соответствует checkout")
 	}
+	expected, err := gitCodePaths(cfg, repository, commit)
+	if err != nil {
+		return err
+	}
 	var conflicts []error
 	for _, f := range files {
-		rel, err := filepath.Rel(repository, filepath.Join(cfg.ProjectRoot, f.Path))
-		if err != nil || !filepath.IsLocal(rel) {
-			return errors.New("code_basis: файл вне Git checkout")
-		}
-		b, err := gitRead(cfg.ProjectRoot, "show", commit+":"+filepath.ToSlash(rel))
-		if err == nil && bytes.Equal(b, data[f.Path]) {
+		rel, ok := expected[f.Path]
+		if !ok {
+			rel, err := filepath.Rel(repository, filepath.Join(cfg.ProjectRoot, f.Path))
+			if err != nil || !filepath.IsLocal(rel) {
+				return errors.New("code_basis: файл вне Git checkout")
+			}
+			conflicts = append(conflicts, fmt.Errorf("code_basis: %q — %s", f.Path, gitMissingReason(repository, filepath.ToSlash(rel))))
 			continue
 		}
-		reason := "tracked: выбранные bytes отличаются от commit"
+		delete(expected, f.Path)
+		b, err := gitRead(repository, "show", commit+":"+rel)
 		if err != nil {
-			reason = gitMissingReason(cfg.ProjectRoot, filepath.ToSlash(rel))
+			conflicts = append(conflicts, fmt.Errorf("code_basis: %q — %w", f.Path, err))
+		} else if !bytes.Equal(b, data[f.Path]) {
+			conflicts = append(conflicts, fmt.Errorf("code_basis: %q — tracked: выбранные bytes отличаются от commit", f.Path))
 		}
-		conflicts = append(conflicts, fmt.Errorf("code_basis: %q — %s", f.Path, reason))
+	}
+	missing := make([]string, 0, len(expected))
+	for path := range expected {
+		missing = append(missing, path)
+	}
+	sort.Strings(missing)
+	for _, path := range missing {
+		conflicts = append(conflicts, fmt.Errorf("code_basis: %q — tracked: выбранный файл из commit отсутствует в рабочем срезе", path))
 	}
 	slog.Debug("external: проверка Git-основания", "files", len(files), "conflicts", len(conflicts))
 	return errors.Join(conflicts...)
+}
+
+// gitCodePaths applies the same CONFIG selection to the commit and checkout (§78).
+func gitCodePaths(cfg Config, repository, commit string) (map[string]string, error) {
+	prefix, err := filepath.Rel(repository, cfg.ProjectRoot)
+	if err != nil || !filepath.IsLocal(prefix) {
+		return nil, errors.New("code_basis: project_root вне Git checkout")
+	}
+	args := []string{"--literal-pathspecs", "ls-tree", "--full-tree", "-rz", "--name-only", commit, "--"}
+	for _, group := range []Sources{cfg.Code, cfg.Tests} {
+		for _, path := range group.Paths {
+			args = append(args, filepath.ToSlash(filepath.Join(prefix, path)))
+		}
+	}
+	raw, err := gitRead(repository, args...)
+	if err != nil {
+		return nil, err
+	}
+	paths := map[string]string{}
+	for path := range strings.SplitSeq(string(raw), "\x00") {
+		if path == "" {
+			continue
+		}
+		rel, err := filepath.Rel(prefix, path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return nil, errors.New("code_basis: путь commit вне project_root")
+		}
+		if sourceSelected(cfg.Code, rel) || sourceSelected(cfg.Tests, rel) {
+			paths[rel] = path
+			if len(paths) > 25000 {
+				return nil, errors.New("code_basis: commit содержит более 25000 выбранных code/tests")
+			}
+		}
+	}
+	return paths, nil
 }
 
 func gitMissingReason(root, path string) string {
@@ -692,7 +742,7 @@ func validateExternalSpecs(cfg Config, x externalInput) error {
 	if cfg.IndexMode == "accepted" {
 		return nil
 	}
-	m := Manifest{Files: externalSourceFiles(x.manifest)}
+	m := Manifest{Config: cfg, Files: externalSourceFiles(x.manifest)}
 	// Use a stable order for diagnostics, regardless of manifest ordering.
 	sort.Slice(m.Files, func(i, j int) bool { return m.Files[i].Path < m.Files[j].Path })
 	for _, file := range m.Files {
@@ -709,7 +759,10 @@ func validateExternalSpecs(cfg Config, x externalInput) error {
 			return errors.New("не более 512 требований")
 		}
 	}
-	return resolveQuestionReferences(&m, func(path string) ([]byte, error) { return x.files[path], nil })
+	if err := resolveQuestionReferences(&m, func(path string) ([]byte, error) { return x.files[path], nil }); err != nil {
+		return err
+	}
+	return assignRequirements(&m)
 }
 
 func sourceSelected(group Sources, path string) bool {
@@ -725,9 +778,6 @@ func sourceSelected(group Sources, path string) bool {
 }
 
 func installExternal(configPath string, cfg Config, x externalInput, codeData map[string][]byte) (any, error) {
-	if err := os.MkdirAll(cfg.ReportsDir, 0700); err != nil {
-		return nil, err
-	}
 	if err := ensureRetention(cfg); err != nil {
 		return nil, err
 	}
@@ -736,18 +786,23 @@ func installExternal(configPath string, cfg Config, x externalInput, codeData ma
 		return nil, err
 	}
 	defer reports.Close()
-	pinRaw, _ := json.Marshal(externalScopeIdentity(cfg.External))
-	prior, pinErr := readRoot(reports, "._external-identity.json", maxConfig)
-	if pinErr == nil && !bytes.Equal(prior, pinRaw) {
-		return nil, errors.New("reports_dir уже принадлежит другому project/corpus/scope")
-	}
-	if pinErr != nil && !os.IsNotExist(pinErr) {
-		return nil, pinErr
-	}
 	if err := reports.MkdirAll("._inputs", 0700); err != nil {
 		return nil, err
 	}
 	if err := noSymlinks(reports, "._inputs"); err != nil {
+		return nil, err
+	}
+	// The workspace lock protects against release/export. The input lock
+	// serializes importers, including the first publication and marker repair.
+	unlock, err := lockWorkspaces([]string{filepath.Join(cfg.ReportsDir, "._inputs")}, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	owner := externalScopeIdentity(cfg.External)
+	pinRaw, _ := json.Marshal(owner)
+	pinnedIdentity, err := verifyExternalOwner(reports, owner, pinRaw)
+	if err != nil {
 		return nil, err
 	}
 	identityCfg := cfg
@@ -767,6 +822,10 @@ func installExternal(configPath string, cfg Config, x externalInput, codeData ma
 		if err != nil {
 			return nil, err
 		}
+		if !managedExternalRoot(existing) || existing.ProjectRoot != filepath.Join(target, "tree") ||
+			existing.ReportsDir != cfg.ReportsDir || externalScopeIdentity(existing.External) != owner {
+			return nil, errors.New("external: чужая привязка установленного входа")
+		}
 		if citationRetention(cfg) {
 			ext := *existing.External
 			ext.CodeRoot = runtimeSourceRoot(cfg)
@@ -775,10 +834,11 @@ func installExternal(configPath string, cfg Config, x externalInput, codeData ma
 				return nil, err
 			}
 		}
-		if _, err := snapshot(existing); err != nil && cfg.IndexMode != "accepted" {
+		// Integrity is mandatory even before the operator accepts any requirements.
+		if err := validateExternalTree(existing, x); err != nil {
 			return nil, err
 		}
-		if _, err := boundExternal(existing, append(externalSourceFiles(x.manifest), x.code...)); err != nil {
+		if err := runtimeSourcesCurrent(existing); err != nil {
 			return nil, err
 		}
 		if citationRetention(cfg) {
@@ -791,6 +851,9 @@ func installExternal(configPath string, cfg Config, x externalInput, codeData ma
 			if err := atomicWrite(reports, "._inputs/"+key+"/config.yaml", data, 0400); err != nil {
 				return nil, err
 			}
+		}
+		if !pinnedIdentity {
+			saveExternalOwner(reports, pinRaw)
 		}
 		return map[string]any{"config": filepath.Join(target, "config.yaml"), "basis": externalBasis(x), "installed": false}, nil
 	} else if !os.IsNotExist(err) {
@@ -857,26 +920,88 @@ func installExternal(configPath string, cfg Config, x externalInput, codeData ma
 	// Validate the complete staged tree before the single publication point.
 	probe := cfg
 	probe.ProjectRoot = filepath.Join(stage, "tree")
-	probe.External = &ext
-	probe.External.Input = filepath.Join(stage, "audit-input.json")
-	if _, err := scanSnapshot(probe); err != nil {
+	stageExt := ext
+	stageExt.Input = filepath.Join(stage, "audit-input.json")
+	probe.External = &stageExt
+	if err := validateExternalTree(probe, x); err != nil {
 		return nil, err
 	}
 	if err := os.Rename(stage, target); err != nil {
 		return nil, err
 	}
-	if err := atomicWrite(reports, "._external-identity.json", pinRaw, 0400); err != nil {
-		return nil, err
+	if !pinnedIdentity {
+		saveExternalOwner(reports, pinRaw)
 	}
 	return map[string]any{"config": filepath.Join(target, "config.yaml"), "basis": externalBasis(x), "installed": true}, nil
 }
 
-func externalScopeIdentity(ext *ExternalConfig) any {
-	return struct {
-		Project string `json:"project"`
-		Corpus  string `json:"corpus"`
-		Scope   string `json:"scope"`
-	}{ext.Project, ext.Corpus, ext.Scope}
+func validateExternalTree(cfg Config, x externalInput) error {
+	m, err := scanSnapshot(cfg)
+	if err != nil {
+		return err
+	}
+	if m.External.InputSHA256 != digest(x.raw) || cfg.External.CodeSHA256 != codeDigest(x.code) {
+		return errors.New("external: установленное основание отличается от проверенного входа")
+	}
+	if cfg.IndexMode == "accepted" {
+		return nil
+	}
+	return assignRequirements(&m)
+}
+
+const externalIdentityFile = "._external-identity.json"
+
+func verifyExternalOwner(reports *os.Root, owner externalOwner, pin []byte) (bool, error) {
+	otherOwner := errors.New("reports_dir уже принадлежит другому project/corpus/scope")
+	prior, err := readRoot(reports, externalIdentityFile, maxConfig)
+	if err == nil {
+		if !bytes.Equal(prior, pin) {
+			return false, otherOwner
+		}
+		return true, nil
+	}
+	if !os.IsNotExist(err) {
+		return false, err
+	}
+	// A committed input contains its identity even if the process stopped
+	// before writing the cached marker. A staged directory never claims ownership.
+	entries, err := fs.ReadDir(reports.FS(), "._inputs")
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if !validDigest(entry.Name()) {
+			continue
+		}
+		raw, err := readRoot(reports, "._inputs/"+entry.Name()+"/config.yaml", maxConfig)
+		if err != nil {
+			return false, fmt.Errorf("external: проверка владельца входа %s: %w", entry.Name(), err)
+		}
+		var config Config
+		if err := yaml.Unmarshal(raw, &config); err != nil || config.Version != 1 || config.External == nil {
+			return false, fmt.Errorf("external: не удалось прочитать владельца входа %s", entry.Name())
+		}
+		if externalScopeIdentity(config.External) != owner {
+			return false, otherOwner
+		}
+	}
+	return false, nil
+}
+
+func saveExternalOwner(reports *os.Root, pin []byte) {
+	if err := atomicWrite(reports, externalIdentityFile, pin, 0400); err != nil {
+		slog.Warn("external: вход установлен; маркер владельца будет восстановлен при повторе", "error", err)
+	}
+}
+
+type externalOwner struct {
+	Project string `json:"project"`
+	Corpus  string `json:"corpus"`
+	Scope   string `json:"scope"`
+}
+
+func externalScopeIdentity(ext *ExternalConfig) externalOwner {
+	return externalOwner{ext.Project, ext.Corpus, ext.Scope}
 }
 
 func externalSourceFiles(m ExternalManifest) []SourceFile {

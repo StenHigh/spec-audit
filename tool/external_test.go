@@ -414,6 +414,149 @@ func TestExternalGitBasis(t *testing.T) {
 	runFail(t, "external", "check", f.config, f.input)
 }
 
+func TestExternalGitBasisChecksCompleteSelectedPaths(t *testing.T) {
+	f := newExternalFixture(t)
+	cfg, err := loadConfig(f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Code.Paths = append(cfg.Code.Paths, "package")
+	cfg.Code.Include = []string{"*.go", "go.mod"}
+	config, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, f.config, config)
+	selected := filepath.Join(cfg.ProjectRoot, "package", "feature.go")
+	excluded := filepath.Join(cfg.ProjectRoot, "package", "readme.txt")
+	writeFixture(t, selected, []byte("package feature\n"))
+	writeFixture(t, filepath.Join(cfg.ProjectRoot, "package", "retained.go"), []byte("package feature\n"))
+	writeFixture(t, excluded, []byte("Documentation\n"))
+	// The source root is below the checkout root.
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", f.base}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	git("add", "source")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+	f.request.CodeBasis = mustJSON(t, map[string]string{"kind": "git", "repository": f.base, "commit": git("rev-parse", "HEAD")})
+	f.save(t)
+	runOK(t, "external", "check", f.config, f.input)
+	if err := os.Remove(excluded); err != nil {
+		t.Fatal(err)
+	}
+	runOK(t, "external", "check", f.config, f.input)
+	runOK(t, "external", "import", f.config, f.input)
+	if err := os.Remove(selected); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"check", "import"} {
+		_, err := execute([]string{"external", op, f.config, f.input})
+		if err == nil || !strings.Contains(err.Error(), "package/feature.go") {
+			t.Errorf("%s must diagnose the missing selected Git file: %v", op, err)
+		}
+	}
+}
+
+func TestExternalDeclaredRequirementsValidatedBeforeImport(t *testing.T) {
+	for _, scenario := range []string{"duplicate id", "unknown scope id"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newExternalFixture(t)
+			var want string
+			if scenario == "duplicate id" {
+				path := filepath.Join(f.corpus, "rules.md")
+				raw := append(readFixture(t, path), []byte("\n### REQ-DEMO-001 — Повтор\n\nУсловие: Всегда.\nТребование: Проверить настройку.\nПроверка: Прочитать настройку.\n")...)
+				writeFixture(t, path, raw)
+				f.manifest.Files[0].Size = int64(len(raw))
+				f.manifest.Files[0].SHA256 = digest(raw)
+				f.save(t)
+				want = "повторный requirement ID"
+			} else {
+				cfg, err := loadConfig(f.config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Scopes = []Scope{{ID: "custom", Focus: "Нормы", Requirements: []string{"REQ-DEMO-999"}}}
+				raw, err := yaml.Marshal(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFixture(t, f.config, raw)
+				want = "REQ-DEMO-999"
+			}
+			for _, op := range []string{"check", "import"} {
+				_, err := execute([]string{"external", op, f.config, f.input})
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s must refuse the declared input before installation: %v", op, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(f.base, "runs")); !os.IsNotExist(err) {
+				t.Fatalf("invalid input produced a reports directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestExternalReimportBeforeFirstAcceptanceVerifiesTree(t *testing.T) {
+	config, base := acceptedFixture(t)
+	f := externalFromConfig(t, config, base)
+	installed := f.install(t)
+	second := runOK(t, "external", "import", config, f.input).(map[string]any)
+	if second["installed"] != false || second["config"] != installed {
+		t.Fatalf("unchanged import before acceptance must be idempotent: %v", second)
+	}
+	if err := os.Remove(filepath.Join(filepath.Dir(installed), "tree", "go.mod")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := execute([]string{"external", "import", config, f.input})
+	if err == nil || !strings.Contains(err.Error(), "go.mod") {
+		t.Fatalf("missing code file must be diagnosed before the first acceptance: %v", err)
+	}
+}
+
+func TestExternalReimportRestoresOwnershipMarker(t *testing.T) {
+	f := newExternalFixture(t)
+	installed := f.install(t)
+	marker := filepath.Join(f.base, "runs", "._external-identity.json")
+	raw := readFixture(t, marker)
+	// Older import could leave a fully installed tree before writing this marker.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	repeated := runOK(t, "external", "import", f.config, f.input).(map[string]any)
+	if repeated["installed"] != false || repeated["config"] != installed {
+		t.Fatalf("retry must reuse the completed installation: %v", repeated)
+	}
+	if !bytes.Equal(readFixture(t, marker), raw) {
+		t.Fatal("retry did not restore the same workspace identity")
+	}
+}
+
+func TestExternalImportRespectsInputLock(t *testing.T) {
+	f := newExternalFixture(t)
+	installed := f.install(t)
+	inputs := filepath.Dir(filepath.Dir(installed))
+	unlock, err := lockWorkspaces([]string{inputs}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = execute([]string{"external", "import", f.config, f.input})
+	unlock()
+	if err == nil || !strings.Contains(err.Error(), "занята активной операцией") {
+		t.Fatalf("import must use the exclusive input lock: %v", err)
+	}
+	repeated := runOK(t, "external", "import", f.config, f.input).(map[string]any)
+	if repeated["installed"] != false || repeated["config"] != installed {
+		t.Fatalf("retry must reuse the completed installation: %v", repeated)
+	}
+}
+
 func TestExternalHistoryPublicationAndScopes(t *testing.T) {
 	f := newExternalFixture(t)
 	configA := f.install(t)

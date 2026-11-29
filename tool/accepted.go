@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode"
+	"unicode/utf8"
 )
 
 const acceptedFile = "._accepted-index.json"
@@ -120,14 +121,21 @@ func decodeDecision(data []byte, out *AcceptedDecision) error {
 // narrowable is the REQ-SA-049 guard: the narrowed statement is non-empty, differs from the candidate's and contains
 // only words (letters/digits, case-insensitive) that the candidate's statement contains — meaning can be removed,
 // never added; the exact original stays in the raw inside the journal.
-func narrowable(original, narrowed string) error {
+func narrowable(original, narrowed string, replay bool) error {
 	if strings.TrimSpace(narrowed) == "" || narrowed == original {
 		return errors.New("narrowed_statement должен быть непустым и отличаться от statement кандидата")
 	}
-	allowed := textTokens("", original)
-	for token := range textTokens("", narrowed) {
-		if !allowed[token] {
-			return fmt.Errorf("narrowed_statement добавляет слово %q, которого нет в statement кандидата; сужение может только убирать смысл", token)
+	allowed := make(map[string]bool)
+	for _, word := range statementWords(original) {
+		allowed[word] = true
+	}
+	for _, word := range statementWords(narrowed) {
+		// Historical journals used the similarity cutoff. Keep their recorded decisions readable.
+		if replay && utf8.RuneCountInString(word) <= 2 {
+			continue
+		}
+		if !allowed[word] {
+			return fmt.Errorf("narrowed_statement добавляет слово %q, которого нет в statement кандидата; сужение может только убирать смысл", word)
 		}
 	}
 	return nil
@@ -316,7 +324,7 @@ func acceptedRequirement(candidate legacyCandidate, target AcceptedTarget) Requi
 }
 
 // A complete, bounded transaction. Old records are not implicitly carried or removed.
-func applyAccepted(state acceptedState, raw legacyRaw, decision AcceptedDecision, rawBytes, decisionBytes []byte) (acceptedState, error) {
+func applyAccepted(state acceptedState, raw legacyRaw, decision AcceptedDecision, rawBytes, decisionBytes []byte, replay bool) (acceptedState, error) {
 	if decision.Version != 1 || !slugRE.MatchString(decision.DecisionID) || decision.BaseIndex != state.Head || decision.RawSHA256 != digest(rawBytes) || len(decision.Operations) > 128 {
 		return state, errors.New("неверное решение, raw hash или stale base_index")
 	}
@@ -426,7 +434,7 @@ func applyAccepted(state acceptedState, raw legacyRaw, decision AcceptedDecision
 				return state, errors.New("принятие требует title/verification")
 			}
 			if target.Narrowed != "" {
-				if err := narrowable(candidate.Statement, target.Narrowed); err != nil {
+				if err := narrowable(candidate.Statement, target.Narrowed, replay); err != nil {
 					return state, fmt.Errorf("%s: %w", target.Candidate, err)
 				}
 				slog.Debug("reconcile: statement сужен хостом", "candidate", target.Candidate)
@@ -518,7 +526,7 @@ func readAccepted(reportsDir string) (acceptedLedger, acceptedState, error) {
 		for _, moved := range commit.Relocated {
 			decision.Implicit = append(decision.Implicit, AcceptedOperation{"relocate", []string{moved.ID}, []AcceptedTarget{}, implicitRelocateReason, moved.Citations})
 		}
-		state, err = applyAccepted(state, raw, decision, []byte(commit.Raw), []byte(commit.Decision))
+		state, err = applyAccepted(state, raw, decision, []byte(commit.Raw), []byte(commit.Decision), true)
 		if err == nil {
 			state.References, state.Classified = commit.References, commit.Classified
 		}
@@ -561,50 +569,45 @@ func acceptedSources(cfg Config) ([]legacySource, map[string][]byte, map[string]
 	return set, contents, reference, nil
 }
 
-// normativeAnchor rejects turning a candidate into a norm when every citation comes from a reference-only file (REQ-SA-041).
-// reject/defer/retire stay unchecked; an unknown candidate ID is left to applyAccepted so its error text is unchanged.
-func normativeAnchor(raw legacyRaw, decision AcceptedDecision, reference map[string]bool) error {
+func hasNormativeCitation(citations []Citation, reference map[string]bool) bool {
+	return slices.ContainsFunc(citations, func(cite Citation) bool { return !reference[cite.Path] })
+}
+
+func referenceOnlyNorm(records []AcceptedRecord, reference map[string]bool) string {
 	if len(reference) == 0 {
+		return ""
+	}
+	for _, record := range records {
+		if record.Status == "active" && !hasNormativeCitation(record.Requirement.Accepted.Citations, reference) {
+			return record.Requirement.ID
+		}
+	}
+	return ""
+}
+
+// Check the active set before publishing a package, including norms continued or relocated without a candidate.
+func normativeAnchors(state acceptedState, reference map[string]bool) error {
+	id := referenceOnlyNorm(state.Records, reference)
+	if id == "" {
 		return nil
 	}
-	candidates := map[string]legacyCandidate{}
-	for _, candidate := range raw.Candidates {
-		candidates[candidate.ID] = candidate
-	}
-	checked := 0
-	for _, operation := range decision.Operations {
-		if !oneOf(operation.Action, "accept", "rebind", "revise", "reanchor", "split", "merge") {
-			continue
-		}
-		for _, target := range operation.Targets {
-			candidate, ok := candidates[target.Candidate]
-			if !ok {
-				continue
-			}
-			checked++
-			anchored := false
-			for _, cite := range candidate.Citations {
-				if !reference[cite.Path] {
-					anchored = true
-					break
-				}
-			}
-			if !anchored {
-				return fmt.Errorf("кандидат %s цитирует только справочные источники (references); нужна цитата из нормативного файла", target.Candidate)
-			}
+	for _, assignment := range state.History[len(state.History)-1].Assignments {
+		if assignment.RequirementID == id {
+			return fmt.Errorf("кандидат %s цитирует только справочные источники (references); нужна цитата из нормативного файла", assignment.Candidate)
 		}
 	}
-	slog.Debug("reconcile: guard нормативной цитаты", "candidates", checked, "reference_files", len(reference))
-	return nil
+	return fmt.Errorf("норма %s цитирует только справочные источники (references); нужна цитата из нормативного файла", id)
 }
 
 func acceptedFresh(state acceptedState, files []SourceFile) bool {
 	selected, references := map[string]string{}, []string{}
+	reference := map[string]bool{}
 	for _, file := range files {
 		if file.Kind == "spec" {
 			selected[file.Path] = file.SHA256
 			if file.Reference {
 				references = append(references, file.Path)
+				reference[file.Path] = true
 			}
 		}
 	}
@@ -619,7 +622,8 @@ func acceptedFresh(state acceptedState, files []SourceFile) bool {
 	// §55: a file moved between specs and references with the same bytes changes what the norms may rest on.
 	if state.Classified {
 		sort.Strings(references)
-		if !slices.Equal(references, state.References) {
+		// Older binaries could record a reference-only norm despite REQ-SA-041. Its history stays readable.
+		if !slices.Equal(references, state.References) || referenceOnlyNorm(state.Records, reference) != "" {
 			return false
 		}
 	}
@@ -754,9 +758,6 @@ func stageAcceptance(cfg Config, ledger acceptedLedger, state acceptedState, dec
 	if decision == nil {
 		return staged, nil
 	}
-	if err := normativeAnchor(raw, *decision, reference); err != nil {
-		return staged, err
-	}
 	if err := relocatedQuotes(*decision, sources); err != nil {
 		return staged, err
 	}
@@ -766,8 +767,11 @@ func stageAcceptance(cfg Config, ledger acceptedLedger, state acceptedState, dec
 	if len(reference) > 0 {
 		slog.Info("reconcile: справочные источники", "reference_files", len(reference))
 	}
-	next, err := applyAccepted(state, raw, *decision, rawBytes, decisionBytes)
+	next, err := applyAccepted(state, raw, *decision, rawBytes, decisionBytes, false)
 	if err != nil {
+		return staged, err
+	}
+	if err := normativeAnchors(next, reference); err != nil {
 		return staged, err
 	}
 	// §55: the package records which source_set files were references; a later regrouping makes the index stale.
@@ -873,13 +877,17 @@ type matchHint struct {
 	TextSimilarity float64 `json:"text_similarity"`
 }
 
-// textTokens lowers and splits a norm's condition and statement into a word set for the §42.1 similarity.
+func statementWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+}
+
+// textTokens selects the longer words of a norm's condition and statement for §42.1 similarity.
 func textTokens(condition, statement string) map[string]bool {
 	tokens := map[string]bool{}
-	for _, word := range strings.FieldsFunc(strings.ToLower(condition+" "+statement), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-	}) {
-		if len([]rune(word)) > 2 {
+	for _, word := range statementWords(condition + " " + statement) {
+		if utf8.RuneCountInString(word) > 2 {
 			tokens[word] = true
 		}
 	}
@@ -1010,13 +1018,7 @@ func checkedCandidates(raw legacyRaw, state acceptedState, reference map[string]
 	hinted := 0
 	frequency := lineFrequency(state.Records)
 	for _, candidate := range raw.Candidates {
-		normative := false
-		for _, cite := range candidate.Citations {
-			if !reference[cite.Path] {
-				normative = true
-				break
-			}
-		}
+		normative := hasNormativeCitation(candidate.Citations, reference)
 		matches := matchHints(candidate, state.Records, frequency)
 		unique := 0
 		if len(matches) > 0 {

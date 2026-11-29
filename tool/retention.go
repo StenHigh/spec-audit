@@ -433,6 +433,9 @@ func checkTemporarySources(cfg Config, x externalInput, partial bool) error {
 }
 
 func releasableRun(reports *os.Root, runID string, m Manifest, cfg Config) error {
+	if err := validateContradictionCode(m, nil); err != nil {
+		return err
+	}
 	run, err := reports.OpenRoot(runID)
 	if err != nil {
 		return err
